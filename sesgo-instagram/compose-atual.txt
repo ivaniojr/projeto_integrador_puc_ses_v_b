@@ -1,0 +1,113 @@
+name: sesgo-instagram
+services:
+  app:
+    build:
+      context: C:\Users\ivani\OneDrive\EAD_PUC_Goias\2026_2\Projeto_V_B\sesgo-instagram-local-v3\sesgo-instagram\app
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: true
+    environment:
+      DATABASE_URL: postgresql+psycopg2://sesgo:sesgo_local_change_me@postgres:5432/analytics
+      HDFS_URL: http://namenode:9870
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        host_ip: 127.0.0.1
+        target: 8501
+        published: "8501"
+        protocol: tcp
+    volumes:
+      - type: bind
+        source: C:\Users\ivani\OneDrive\EAD_PUC_Goias\2026_2\Projeto_V_B\sesgo-instagram-local-v3\sesgo-instagram\data
+        target: /workspace/data
+        bind: {}
+  datanode:
+    command:
+      - hdfs
+      - datanode
+    depends_on:
+      namenode:
+        condition: service_started
+        required: true
+    hostname: datanode
+    image: apache/hadoop:3.4.1
+    networks:
+      default: null
+    volumes:
+      - type: volume
+        source: datanode
+        target: /tmp/hadoop-root/dfs/data
+        volume: {}
+      - type: bind
+        source: C:\Users\ivani\OneDrive\EAD_PUC_Goias\2026_2\Projeto_V_B\sesgo-instagram-local-v3\sesgo-instagram\config
+        target: /opt/hadoop/etc/hadoop
+        read_only: true
+        bind: {}
+  namenode:
+    command:
+      - hdfs
+      - namenode
+    environment:
+      ENSURE_NAMENODE_DIR: /tmp/hadoop-root/dfs/name
+    hostname: namenode
+    image: apache/hadoop:3.4.1
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        target: 9870
+        published: "9870"
+        protocol: tcp
+    volumes:
+      - type: volume
+        source: namenode
+        target: /tmp/hadoop-root/dfs/name
+        volume: {}
+      - type: bind
+        source: C:\Users\ivani\OneDrive\EAD_PUC_Goias\2026_2\Projeto_V_B\sesgo-instagram-local-v3\sesgo-instagram\config
+        target: /opt/hadoop/etc/hadoop
+        read_only: true
+        bind: {}
+  postgres:
+    environment:
+      POSTGRES_DB: analytics
+      POSTGRES_PASSWORD: sesgo_local_change_me
+      POSTGRES_USER: sesgo
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U sesgo -d analytics
+      interval: 5s
+      retries: 15
+    image: postgres:16
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        host_ip: 127.0.0.1
+        target: 5432
+        published: "5433"
+        protocol: tcp
+    volumes:
+      - type: volume
+        source: pgdata
+        target: /var/lib/postgresql/data
+        volume: {}
+      - type: bind
+        source: C:\Users\ivani\OneDrive\EAD_PUC_Goias\2026_2\Projeto_V_B\sesgo-instagram-local-v3\sesgo-instagram\sql\init.sql
+        target: /docker-entrypoint-initdb.d/init.sql
+        read_only: true
+        bind: {}
+networks:
+  default:
+    name: sesgo-instagram_default
+volumes:
+  datanode:
+    name: sesgo-instagram_datanode
+  namenode:
+    name: sesgo-instagram_namenode
+  pgdata:
+    name: sesgo-instagram_pgdata

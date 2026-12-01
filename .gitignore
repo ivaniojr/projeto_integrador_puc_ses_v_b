@@ -1,0 +1,12 @@
+# Credenciais e variáveis de ambiente (mantém arquivos .example)
+.env
+.env.*
+!*.example
+
+# Cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Modelo local Hugging Face (>1 GB; baixado automaticamente na 1ª execução)
+**/models/sentiment/

@@ -1,0 +1,310 @@
+import hashlib
+import os
+import unicodedata
+
+import pandas as pd
+import streamlit as st
+from sqlalchemy import create_engine, text
+
+st.set_page_config(page_title='SES-GO | Percepção pública', layout='wide')
+engine = create_engine(os.environ['DATABASE_URL'], pool_pre_ping=True)
+
+
+def norm(value):
+    value = unicodedata.normalize('NFKD', str(value).lower())
+    return ''.join(char for char in value if not unicodedata.combining(char))
+
+
+def classify(value):
+    t = norm(value)
+    negatives = ['demora', 'falta', 'ruim', 'pessimo', 'reclam', 'espera', 'atraso', 'sem medico', 'nao atende', 'problema']
+    positives = ['obrigad', 'parabens', 'excelente', 'otimo', 'bom atendimento', 'agradeco', 'eficiente']
+    neg = sum(x in t for x in negatives)
+    pos = sum(x in t for x in positives)
+    sentiment = 'negativo' if neg > pos else 'positivo' if pos > neg else 'neutro'
+    topics = {
+        'medicamentos': ['medicamento', 'remedio', 'farmacia'],
+        'atendimento': ['atendimento', 'medico', 'enfermeiro', 'hospital'],
+        'regulacao': ['regulacao', 'vaga', 'leito'],
+        'exames': ['exame', 'consulta'],
+        'infraestrutura': ['estrutura', 'equipamento', 'obra'],
+    }
+    topic = next((key for key, words in topics.items() if any(w in t for w in words)), 'outros')
+    return sentiment, topic
+
+
+@st.cache_resource(show_spinner=False)
+def get_nlp_model():
+    from transformers import AutoTokenizer, AutoModelForSequenceClassification, pipeline
+    model_id = 'cardiffnlp/twitter-xlm-roberta-base-sentiment'
+    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=False)
+    model = AutoModelForSequenceClassification.from_pretrained(model_id)
+    return pipeline('text-classification', model=model, tokenizer=tokenizer, device=-1)
+
+
+def classify_nlp(value, model):
+    result = model(str(value)[:1200], truncation=True, max_length=512)[0]
+    label = str(result['label']).lower()
+    mapping = {
+        'negative': 'negativo', 'neutral': 'neutro', 'positive': 'positivo',
+        'label_0': 'negativo', 'label_1': 'neutro', 'label_2': 'positivo',
+    }
+    sentiment = mapping.get(label)
+    if sentiment is None:
+        raise ValueError(f'Rótulo inesperado do modelo: {label}')
+    return sentiment, classify(value)[1]
+
+
+def terms_df():
+    return pd.read_sql('SELECT id,term,kind,active FROM terms ORDER BY id', engine)
+
+
+def comments_df():
+    return pd.read_sql('''
+        SELECT c.id, c.published_at, c.imported_at, c.content, c.post_url,
+               a.sentiment, a.topic, a.matched_terms, a.processed_at
+        FROM comments c LEFT JOIN analysis a ON a.comment_id = c.id
+        ORDER BY c.imported_at DESC, c.id
+    ''', engine)
+
+
+st.title('Monitoramento de percepção pública — SES-GO')
+st.caption('Protótipo local: análise exploratória, não representa pesquisa populacional. Sem coleta automática do Instagram.')
+t1, t2, t3, t4 = st.tabs(['Dashboard', 'Importação', 'Termos de pesquisa', 'Comparação IA x Regras'])
+
+with t3:
+    with st.form('add_term'):
+        term = st.text_input('Hashtag ou expressão')
+        kind = st.selectbox('Tipo', ['hashtag', 'expressao'])
+        if st.form_submit_button('Cadastrar') and term.strip():
+            with engine.begin() as con:
+                con.execute(text('INSERT INTO terms(term,kind) VALUES (:t,:k) ON CONFLICT DO NOTHING'), {'t': term.strip(), 'k': kind})
+            st.rerun()
+    df_terms = terms_df()
+    st.dataframe(df_terms, hide_index=True, use_container_width=True)
+    selected = st.selectbox('Selecione um termo', df_terms['id'].tolist() if len(df_terms) else [])
+    c1, c2 = st.columns(2)
+    if c1.button('Ativar/desativar', disabled=selected is None):
+        with engine.begin() as con:
+            con.execute(text('UPDATE terms SET active=NOT active WHERE id=:i'), {'i': int(selected)})
+        st.rerun()
+    if c2.button('Excluir', disabled=selected is None):
+        with engine.begin() as con:
+            con.execute(text('DELETE FROM terms WHERE id=:i'), {'i': int(selected)})
+        st.rerun()
+    upload_terms = st.file_uploader('Importar termos CSV (colunas: term,kind)', type=['csv'], key='terms')
+    if upload_terms and st.button('Importar lista de termos'):
+        incoming = pd.read_csv(upload_terms)
+        if not {'term', 'kind'}.issubset(incoming.columns):
+            st.error('Colunas obrigatórias: term,kind')
+        else:
+            with engine.begin() as con:
+                for _, r in incoming.iterrows():
+                    if str(r['kind']) in ('hashtag', 'expressao') and str(r['term']).strip():
+                        con.execute(text('INSERT INTO terms(term,kind) VALUES (:t,:k) ON CONFLICT DO NOTHING'), {'t': str(r['term']).strip(), 'k': str(r['kind'])})
+            st.success('Lista importada.')
+            st.rerun()
+
+with t2:
+    st.write('Importe somente dados obtidos legalmente. Não inclua nomes, perfis, telefones ou informações clínicas.')
+    f = st.file_uploader('CSV ou Excel com coluna comentario; opcionais: id, post_url, data', type=['csv', 'xlsx'])
+    if f and st.button('Importar comentários'):
+        incoming = pd.read_excel(f) if f.name.endswith('.xlsx') else pd.read_csv(f)
+        if 'comentario' not in incoming.columns:
+            st.error('A coluna comentario é obrigatória.')
+        else:
+            count = 0
+            with engine.begin() as con:
+                for _, r in incoming.iterrows():
+                    content = str(r['comentario']).strip()
+                    if not content or content.lower() == 'nan':
+                        continue
+                    post_url = str(r.get('post_url', ''))
+                    published = pd.to_datetime(r.get('data'), errors='coerce')
+                    date_value = None if pd.isna(published) else published.to_pydatetime()
+                    raw_id = str(r.get('id', ''))
+                    ident = hashlib.sha256((raw_id + '|' + post_url + '|' + content).encode()).hexdigest()
+                    result = con.execute(text('''
+                        INSERT INTO comments(id,post_url,published_at,content)
+                        VALUES (:id,:url,:date,:content) ON CONFLICT DO NOTHING
+                    '''), {'id': ident, 'url': post_url, 'date': date_value, 'content': content})
+                    count += result.rowcount
+            st.success(f'{count} comentários novos importados; duplicidades ignoradas.')
+    method = st.radio('Método de classificação', ['IA multilíngue (modelo local)', 'Regras demonstrativas'], horizontal=True)
+    st.caption('O modelo de IA é baixado na primeira execução (requer internet); depois utiliza cache local. Resultados precisam de validação humana.')
+    if st.button('Classificar comentários'):
+        active = terms_df().query('active == True')['term'].tolist()
+        model = None
+        if method.startswith('IA'):
+            try:
+                with st.spinner('Carregando modelo de IA no processador (CPU)...'):
+                    model = get_nlp_model()
+            except Exception as exc:
+                st.error(f'Não foi possível carregar o modelo: {exc}. Selecione regras demonstrativas para continuar.')
+                st.stop()
+        with engine.begin() as con:
+            rows = con.execute(text('SELECT id,content FROM comments')).fetchall()
+            for ident, content in rows:
+                sentiment, topic = classify_nlp(content, model) if model is not None else classify(content)
+                matched = ', '.join(term for term in active if norm(term) in norm(content))
+                con.execute(text('''
+                    INSERT INTO analysis(comment_id,sentiment,topic,matched_terms)
+                    VALUES (:i,:s,:t,:m)
+                    ON CONFLICT(comment_id) DO UPDATE SET
+                        sentiment=:s,topic=:t,matched_terms=:m,processed_at=CURRENT_TIMESTAMP
+                '''), {'i': ident, 's': sentiment, 't': topic, 'm': matched})
+        st.success(f'{len(rows)} comentários classificados.')
+        st.caption('Para atualizar o Hive/HDFS, execute novamente o lote Spark no terminal.')
+
+with t1:
+    data = comments_df()
+    if data.empty:
+        st.info('Importe comentários para visualizar indicadores.')
+    else:
+        data['published_at'] = pd.to_datetime(data['published_at'], errors='coerce')
+        data['imported_at'] = pd.to_datetime(data['imported_at'], errors='coerce')
+        data['processed_at'] = pd.to_datetime(data['processed_at'], errors='coerce')
+        data['sentiment'] = data['sentiment'].fillna('não classificado')
+        data['topic'] = data['topic'].fillna('não classificado')
+        st.subheader('Filtros')
+        fc1, fc2, fc3 = st.columns(3)
+        sentiment_options = sorted(data['sentiment'].unique().tolist())
+        topic_options = sorted(data['topic'].unique().tolist())
+        sentiments = fc1.multiselect('Sentimento', sentiment_options, default=sentiment_options)
+        topics = fc2.multiselect('Assunto', topic_options, default=topic_options)
+        date_basis = fc3.selectbox('Data de referência', ['Publicação', 'Importação'])
+        date_col = 'published_at' if date_basis == 'Publicação' else 'imported_at'
+        valid_dates = data[date_col].dropna()
+        period = None
+        if not valid_dates.empty:
+            start_date, end_date = valid_dates.min().date(), valid_dates.max().date()
+            period = st.date_input('Período', value=(start_date, end_date), min_value=start_date, max_value=end_date)
+        else:
+            st.info('Não há datas disponíveis para filtrar pelo critério selecionado.')
+        filtered = data[data['sentiment'].isin(sentiments) & data['topic'].isin(topics)].copy()
+        if period is not None and len(period) == 2:
+            start_date, end_date = period
+            if start_date > end_date:
+                st.warning('A data inicial não pode ser posterior à final.')
+                filtered = filtered.iloc[0:0]
+            else:
+                dates = filtered[date_col].dt.date
+                filtered = filtered[(dates >= start_date) & (dates <= end_date)]
+        st.caption('Indicadores calculados sobre os registros que atendem aos filtros selecionados.')
+        total = len(filtered)
+        classified = int((filtered['sentiment'] != 'não classificado').sum())
+        positive = int((filtered['sentiment'] == 'positivo').sum())
+        negative = int((filtered['sentiment'] == 'negativo').sum())
+        neutral = int((filtered['sentiment'] == 'neutro').sum())
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric('Comentários', total)
+        m2.metric('Classificados', classified)
+        m3.metric('Positivos', f'{positive} ({positive/classified:.0%})' if classified else '0')
+        m4.metric('Negativos', f'{negative} ({negative/classified:.0%})' if classified else '0')
+        m5.metric('Neutros', f'{neutral} ({neutral/classified:.0%})' if classified else '0')
+        if total == 0:
+            st.warning('Nenhum comentário corresponde aos filtros.')
+        else:
+            c1, c2 = st.columns(2)
+            with c1:
+                st.subheader('Distribuição de sentimentos')
+                st.bar_chart(filtered['sentiment'].value_counts().rename_axis('sentimento'))
+            with c2:
+                st.subheader('Distribuição por assunto')
+                st.bar_chart(filtered['topic'].value_counts().rename_axis('assunto'))
+            st.subheader('Sentimentos por assunto')
+            cross = pd.crosstab(filtered['topic'], filtered['sentiment'])
+            st.bar_chart(cross)
+            st.dataframe(cross.reset_index().rename(columns={'topic': 'assunto'}), hide_index=True, use_container_width=True)
+            dated = filtered.dropna(subset=['published_at']).copy()
+            if not dated.empty:
+                dated['mes'] = dated['published_at'].dt.to_period('M').astype(str)
+                st.subheader('Evolução mensal por data de publicação')
+                st.line_chart(dated.groupby(['mes', 'sentiment']).size().unstack(fill_value=0))
+            else:
+                st.info('Evolução temporal indisponível: comentários sem data de publicação.')
+            st.subheader('Comentários detalhados')
+            st.caption('A tabela pode conter texto original. Revise possíveis dados pessoais antes de compartilhar ou exportar.')
+            display_columns = ['published_at', 'content', 'sentiment', 'topic', 'matched_terms', 'processed_at', 'post_url']
+            st.dataframe(filtered[display_columns], hide_index=True, use_container_width=True)
+            st.download_button(
+                'Exportar resultados filtrados (CSV)',
+                filtered[display_columns].to_csv(index=False).encode('utf-8-sig'),
+                'sesgo_analise_filtrada.csv', 'text/csv',
+            )
+    if st.button('Atualizar indicadores'):
+        st.rerun()
+
+
+with t4:
+    st.subheader('Comparação: IA multilíngue x regras demonstrativas')
+    st.caption('Executa os dois métodos sobre os mesmos comentários, sem alterar a tabela analysis. Concordância entre métodos não equivale a acurácia; para medir acurácia é necessária rotulagem humana de referência.')
+    source = pd.read_sql('SELECT id, content, published_at FROM comments ORDER BY id', engine)
+    if source.empty:
+        st.info('Importe comentários antes de comparar os métodos.')
+    else:
+        st.write(f'Comentários disponíveis: {len(source)}')
+        max_rows = st.number_input('Quantidade máxima de comentários para comparar', min_value=1, max_value=len(source), value=min(len(source), 100), step=1)
+        st.caption('A IA utiliza CPU e pode demorar. O primeiro uso baixa o modelo e requer acesso à internet.')
+        if st.button('Executar comparação', type='primary'):
+            try:
+                with st.spinner('Carregando modelo de IA...'):
+                    model = get_nlp_model()
+                selected = source.head(int(max_rows))
+                results = []
+                progress = st.progress(0, text='Comparando comentários...')
+                for index, row in enumerate(selected.itertuples(index=False), start=1):
+                    rules_sentiment, rules_topic = classify(row.content)
+                    ai_sentiment, ai_topic = classify_nlp(row.content, model)
+                    results.append({
+                        'id': row.id,
+                        'comentario': row.content,
+                        'data_publicacao': row.published_at,
+                        'regras': rules_sentiment,
+                        'ia': ai_sentiment,
+                        'assunto': rules_topic,
+                        'concordam': rules_sentiment == ai_sentiment,
+                    })
+                    progress.progress(index / len(selected), text=f'Comparados: {index}/{len(selected)}')
+                st.session_state['sesgo_comparison'] = pd.DataFrame(results)
+                progress.empty()
+            except Exception as exc:
+                st.error(f'Falha na comparação: {exc}')
+        comparison = st.session_state.get('sesgo_comparison')
+        if comparison is not None and not comparison.empty:
+            total_compared = len(comparison)
+            agreed = int(comparison['concordam'].sum())
+            disagreed = total_compared - agreed
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric('Comparados', total_compared)
+            m2.metric('Concordância', f'{agreed / total_compared:.1%}')
+            m3.metric('Concordâncias', agreed)
+            m4.metric('Divergências', disagreed)
+            c1, c2 = st.columns(2)
+            with c1:
+                st.subheader('Distribuição por método')
+                counts = pd.DataFrame({
+                    'Regras': comparison['regras'].value_counts(),
+                    'IA': comparison['ia'].value_counts(),
+                }).fillna(0).astype(int)
+                st.bar_chart(counts)
+            with c2:
+                st.subheader('Matriz de concordância')
+                matrix = pd.crosstab(comparison['regras'], comparison['ia'], rownames=['Regras'], colnames=['IA'])
+                st.dataframe(matrix, use_container_width=True)
+            st.subheader('Comentários com divergência')
+            divergent = comparison.loc[~comparison['concordam'], ['comentario', 'regras', 'ia', 'assunto']]
+            if divergent.empty:
+                st.success('Os métodos concordaram em todos os comentários comparados.')
+            else:
+                st.dataframe(divergent, hide_index=True, use_container_width=True)
+            st.subheader('Resultado completo')
+            st.dataframe(comparison, hide_index=True, use_container_width=True)
+            st.caption('A exportação contém o texto original dos comentários. Revise dados pessoais antes de compartilhar.')
+            st.download_button(
+                'Exportar comparação (CSV)',
+                comparison.to_csv(index=False).encode('utf-8-sig'),
+                'sesgo_comparacao_ia_regras.csv',
+                mime='text/csv',
+            )
+            st.info('Para calcular precisão, recall, F1 e matriz de confusão contra a verdade, será necessário um conjunto de comentários rotulados manualmente.')

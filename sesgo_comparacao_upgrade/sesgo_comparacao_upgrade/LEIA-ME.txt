@@ -1,0 +1,13 @@
+SES-GO - Comparacao IA x Regras
+
+1. Faça backup de app/main.py.
+2. Copie app/main.py deste pacote para a pasta app do seu projeto.
+3. Na raiz do projeto, execute no CMD:
+   docker compose up -d --build app
+4. Abra http://localhost:8501 e a aba 'Comparação IA x Regras'.
+5. Escolha a quantidade de comentários e clique em 'Executar comparação'.
+
+A comparação é executada na aplicação e não altera o banco de dados.
+O modelo multilíngue pode precisar de internet no primeiro uso.
+Concordância entre métodos NÃO é medida de acurácia.
+Os resultados ficam em memória da sessão Streamlit e podem ser exportados em CSV.

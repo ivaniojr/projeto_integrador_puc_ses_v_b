@@ -1,0 +1,16 @@
+ATUALIZAÇÃO DO DASHBOARD SES-GO
+
+1. Faça backup de app\main.py.
+2. Extraia o arquivo app\main.py deste pacote na pasta raiz do projeto,
+   substituindo o arquivo antigo.
+3. No CMD, na raiz do projeto, execute:
+   docker compose up -d --build app
+4. Acesse http://localhost:8501
+
+O app lê os indicadores diretamente do PostgreSQL; não exige executar Spark/Hive
+para visualizar novas classificações. Para sincronizar os dados no HDFS/Hive,
+execute depois: docker compose --profile processing run --rm spark
+
+Sem mudanças em app\requirements.txt, app\Dockerfile ou sql\init.sql.
+Atenção: a classificação atual do app usa IA opcional ou regras demonstrativas;
+o código não registra no banco qual método foi usado em cada classificação.

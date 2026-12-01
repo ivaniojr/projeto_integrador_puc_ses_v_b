@@ -1,0 +1,76 @@
+services:
+  namenode:
+    image: apache/hadoop:3.4.1
+    hostname: namenode
+    command: ["hdfs", "namenode"]
+    environment:
+      ENSURE_NAMENODE_DIR: /tmp/hadoop-hadoop/dfs/name
+    volumes:
+      - namenode:/tmp/hadoop-root/dfs/name
+      - ./config:/opt/hadoop/etc/hadoop:ro
+    ports:
+      - "9870:9870"
+  datanode:
+    image: apache/hadoop:3.4.1
+    hostname: datanode
+    command: ["hdfs", "datanode"]
+    volumes:
+      - datanode:/tmp/hadoop-root/dfs/data
+      - ./config:/opt/hadoop/etc/hadoop:ro
+    depends_on: [namenode]
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: sesgo
+      POSTGRES_PASSWORD: sesgo_local_change_me
+      POSTGRES_DB: analytics
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports: ["127.0.0.1:5433:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sesgo -d analytics"]
+      interval: 5s
+      retries: 15
+  app:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql+psycopg2://sesgo:sesgo_local_change_me@postgres:5432/analytics
+      HDFS_URL: http://namenode:9870
+      SENTIMENT_MODEL_PATH: /models/sentiment
+    ports: ["127.0.0.1:8501:8501"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    volumes:
+      - ./data:/workspace/data
+      - ./models:/models
+  hive:
+    image: apache/hive:4.0.1
+    profiles: ["hive"]
+    environment:
+      SERVICE_NAME: hiveserver2
+      HIVE_CUSTOM_CONF_DIR: /hive_custom_conf
+      IS_RESUME: "false"
+    ports: ["127.0.0.1:10000:10000", "127.0.0.1:10002:10002"]
+    volumes:
+      - ./config/hive:/hive_custom_conf:ro
+      - hivewarehouse:/opt/hive/data/warehouse
+    depends_on: [namenode, datanode]
+    mem_limit: 3g
+  spark:
+    build: ./processor
+    profiles: ["processing"]
+    environment:
+      DATABASE_HOST: postgres
+      DATABASE_NAME: analytics
+      DATABASE_USER: sesgo
+      DATABASE_PASSWORD: sesgo_local_change_me
+    depends_on: [namenode, datanode, postgres]
+    volumes:
+      - ./data:/workspace/data
+      - ./config:/opt/hadoop/etc/hadoop:ro
+volumes:
+  namenode:
+  datanode:
+  pgdata:
+  hivewarehouse:
