@@ -3,6 +3,25 @@
 .env.*
 !*.example
 
+# Datasets (Diretriz Projeto Integrador V-B: datasets não devem ser enviados ao repositório)
+*.csv
+*.xlsx
+*.parquet
+
+# Pacotes compactados, backups locais e pastas intermediárias de upgrade
+*.zip
+*_old.*
+*old2.*
+compose-atual.txt
+sesgo-instagram/docker
+instagram_collector_upgrade/
+sesgo_comparacao_upgrade/
+sesgo_dashboard_upgrade/
+sesgo_upgrade/
+sesgo_gerador_sintetico/
+/hive.sql
+/process.py
+
 # Cache Python
 __pycache__/
 *.py[cod]
